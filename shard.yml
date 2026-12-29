@@ -1,0 +1,17 @@
+name: inline_redis
+version: 0.1.0
+crystal: ">= 1.10.0"
+license: MIT
+
+description: |
+  In-process Redis server: RESP2 over TCP, in-memory storage, no
+  persistence. Created for embedded queues — kiq.cr (Sidekiq-семантика)
+  получает настоящий Redis внутри приложения и работает одинаково на
+  машине с Redis и без (телефон, dev-машина без контейнера).
+
+authors:
+  - OrelSokolov
+
+development_dependencies:
+  redis:
+    github: jgaskins/redis
