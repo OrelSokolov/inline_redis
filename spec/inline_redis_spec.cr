@@ -173,4 +173,40 @@ describe "inline_redis" do
       end
     end
   end
+
+  it "MULTI/EXEC: буфер применяется целиком, ответы — по числу команд" do
+    with_server do |server, r|
+      # форма вызова в точности как redis.multi в kiq.cr (batch/callback)
+      results = r.multi do |tx|
+        tx.set("m:1", "a")
+        tx.lpush("m:queue", "job")
+        tx.hset("m:h", {"f" => "v"})
+        tx.incrby("m:stat", 2)
+      end
+      results = results.not_nil! # EXEC обязан вернуть массив ответов
+      results.size.should eq(4)
+      r.get("m:1").should eq("a")
+      r.llen("m:queue").should eq(1)
+      r.hget("m:h", "f").should eq("v")
+      r.get("m:stat").should eq("2")
+      # повторный MULTI на том же соединении работает
+      r.multi do |tx|
+        tx.set("m:1", "b")
+      end
+      r.get("m:1").should eq("b")
+    end
+  end
+
+  it "DISCARD отбрасывает буфер; EXEC вне MULTI — ERR" do
+    with_server do |server, r|
+      r.multi do |tx|
+        tx.set("m:gone", "x")
+        tx.discard
+      end
+      r.get("m:gone").should be_nil
+      expect_raises Redis::Error, /without MULTI/ do
+        r.run({"exec"})
+      end
+    end
+  end
 end

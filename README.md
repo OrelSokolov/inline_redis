@@ -37,12 +37,13 @@ launcher = Kiq::Launcher.new(config).run
 (`LPUSH/RPUSH/LPOP/RPOP/LLEN/LRANGE/LREM/BLPOP/BRPOP`), сортированные
 множества (`ZADD/ZCARD/ZRANGE/ZRANGEBYSCORE/ZREM/ZREMRANGEBYSCORE/
 ZREMRANGEBYRANK`), серверные (`PING/ECHO/INFO/SELECT/AUTH/DBSIZE/
-KEYS/FLUSHDB`). Незнакомая команда — честный `ERR`.
+KEYS/FLUSHDB`), транзакции (`MULTI/EXEC/DISCARD` — kiq.cr пишет
+batch-атрибуты и dags-стейт через `redis.multi`). Незнакомая команда —
+честный `ERR`.
 
-Нет и не будет: транзакции (`MULTI/EXEC/WATCH`), pub/sub, скрипты,
-`SCAN`-итераторы, персистентность (RDB/AOF) — очередь живёт ровно
-столько, сколько процесс. Это то же поведение, что у dev-Redis без
-настроенных снапшотов.
+Нет и не будет: pub/sub, скрипты, `SCAN`-итераторы, персистентность
+(RDB/AOF) — очередь живёт ровно столько, сколько процесс. Это то же
+поведение, что у dev-Redis без настроенных снапшотов.
 
 ## Гарантии и ограничения
 
@@ -54,6 +55,11 @@ KEYS/FLUSHDB`). Незнакомая команда — честный `ERR`.
   это семантика по умолчанию.
 - **RESP2**: клиент jgaskins/redis при `redis://host:port/0` не шлёт
   ни `AUTH`, ни `SELECT` — обе команды всё равно отвечают `+OK`.
+- **Транзакции без WATCH**: `WATCH/UNWATCH` отвечают `+OK`, но
+  оптимистичных блокировок нет — kiq.cr их не шлёт. Ошибка команды
+  внутри `EXEC` не отменяет остальные (каждая отвечает своим ответом),
+  в отличие от Redis, где ошибка на этапе постановки в очередь отменяет
+  всю транзакцию.
 
 ## Спеки
 

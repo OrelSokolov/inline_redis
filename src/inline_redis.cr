@@ -6,10 +6,11 @@
 # «Redis» живёт в том же процессе. Полный путь очереди работает как с
 # настоящим Redis: LPUSH/BRPOP, retry-сеты (ZADD), heartbeat, статистика.
 #
-# Покрываются только стандартные команды, которыми пользуется kiq.cr
-# (строки, хэши, сеты, списки с блокирующим BRPOP, сортированные множества,
-# TTL) — без транзакций, pub/sub и скриптов. Незнакомая команда честно
-# отвечает ERR.
+# Покрываются только стандартные команды, которыми пользуются kiq.cr и
+# его окружение (строки, хэши, сеты, списки с блокирующим BRPOP,
+# сортированные множества, TTL) плюс транзакции MULTI/EXEC/DISCARD
+# (WATCH/UNWATCH — +OK-заглушки: оптимистичных блокировок нет) — без
+# pub/sub и скриптов. Незнакомая команда честно отвечает ERR.
 #
 # Однопоточность: каждое соединение обслуживается своим файбером, но
 # файберы кооперативны — команда не прерывается посередине, поэтому
@@ -18,7 +19,7 @@
 require "socket"
 
 module InlineRedis
-  VERSION = "0.1.0"
+  VERSION = "0.1.1"
 
   class Error < Exception
   end
@@ -149,10 +150,35 @@ module InlineRedis
 
     private def serve(client : TCPSocket) : Nil
       client.sync = false
+      # MULTI-режим соединения: nil — вне транзакции, иначе буфер команд
+      # этого соединения до EXEC/DISCARD
+      queued : Array(Array(String))? = nil
       loop do
         cmd = read_command(client)
         break if cmd.nil?
-        reply = execute(cmd)
+        name = cmd[0]?.try(&.downcase) || ""
+        if (buffer = queued)
+          case name
+          when "exec"
+            # проигрывается без sleep/IO — файбер не переключается,
+            # транзакция атомарна для остальных соединений
+            reply = buffer.map { |c| execute(c, in_tx: true) }
+            queued = nil
+          when "discard"
+            reply = Status.new("OK")
+            queued = nil
+          when "multi"
+            reply = Err.new("ERR MULTI calls can not be nested")
+          else
+            buffer << cmd
+            reply = Status.new("QUEUED")
+          end
+        elsif name == "multi"
+          queued = [] of Array(String)
+          reply = Status.new("OK")
+        else
+          reply = execute(cmd)
+        end
         begin
           write_reply(client, reply)
           client.flush
@@ -201,7 +227,7 @@ module InlineRedis
 
     # ── диспетчер команд ──────────────────────────────────────────
 
-    def execute(cmd : Array(String)) : Reply
+    def execute(cmd : Array(String), in_tx : Bool = false) : Reply
       name = cmd[0]?.try(&.downcase) || ""
       args = cmd[1..]
       case name
@@ -212,6 +238,9 @@ module InlineRedis
       when "info"     then "redis_version:7.4.0\r\ninline_redis:#{VERSION}\r\n"
       when "dbsize"   then store.keys.size.to_i64
       when "flushdb"  then store.clear; Status.new("OK")
+      when "watch", "unwatch" then Status.new("OK") # заглушки: блокировок нет
+      when "exec"     then Err.new("ERR EXEC without MULTI")
+      when "discard"  then Err.new("ERR DISCARD without MULTI")
       when "keys"
         pattern = args[0]? || "*"
         r = [] of Reply
@@ -256,8 +285,8 @@ module InlineRedis
       when "llen"     then bulk(args, 1) { |a| (store.lists[a[0]]? || [] of String).size.to_i64 }
       when "lrange"   then cmd_lrange(args)
       when "lrem"     then cmd_lrem(args)
-      when "brpop"    then cmd_bpop(args, left: false)
-      when "blpop"    then cmd_bpop(args, left: true)
+      when "brpop"    then cmd_bpop(args, left: false, in_tx: in_tx)
+      when "blpop"    then cmd_bpop(args, left: true, in_tx: in_tx)
 
       # сортированные множества
       when "zadd"             then cmd_zadd(args)
@@ -476,11 +505,12 @@ module InlineRedis
 
     # BRPOP/BLPOP: поллинг 20 мс — очередь in-process, задержка
     # незаметна; timeout = 0 → ждать бесконечно (семантика Redis)
-    private def cmd_bpop(args : Array(String), left : Bool) : Reply
+    private def cmd_bpop(args : Array(String), left : Bool, in_tx : Bool = false) : Reply
       raise Error.new("wrong number of arguments") unless args.size >= 2
       keys = args[0..-2]
       timeout = args[-1].to_f64
-      deadline = timeout > 0 ? Time.utc + timeout.seconds : nil
+      # внутри MULTI не блокирует: есть элемент — забрать, нет — nil
+      deadline = timeout > 0 && !in_tx ? Time.utc + timeout.seconds : nil
       loop do
         keys.each do |k|
           next unless (list = store.lists[k]?) && store.alive?(k) && !list.empty?
@@ -489,7 +519,7 @@ module InlineRedis
           pair << k << value
           return pair
         end
-        break if deadline && Time.utc >= deadline
+        break if in_tx || (deadline && Time.utc >= deadline)
         sleep 20.milliseconds
       end
       nil
